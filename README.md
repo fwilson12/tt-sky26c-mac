@@ -10,11 +10,11 @@ A multiply-accumulate unit that computes the dot product of two signed int8 vect
 
 ## How it works
 
-This is a single multiply-accumulate (MAC) unit, a fundamental building block of AI accelerators. Although I could only fit one MAC onto a 1x1 tile, modern accelerators like Google's TPU construct their matrix multiply units out of grids of up to 256x256 of them, called systolic arrays. Each MAC in the array is a processing element (PE) holding a stationary weight; activations are fed through one column at a time, and each PE multiplies its weight by the current activation, adds it to its incoming partial sum, and passes both the activation and its new partial sum to its neighbors. Each column produces one component of the next layer's pre-activation output, which turns out to be a pretty efficient way to multiply matrices.
+This is a single multiply-accumulate (MAC) unit, a fundamental building block of AI accelerators. Although I could fit only one PE (processing element) onto a 1x1 tile, modern accelerators like Google's TPU construct their matrix multiply units out of grids of up to 256x256 of them, called systolic arrays. Each MAC in the array is a PE holding a stationary weight; activations are skewed and streamed through the array one column at a time, and each PE multiplies its weight by the current activation, adds it to its incoming partial sum (from the PE above), and passes both the activation and its new partial sum to its eastern and southern neighbors, respectively. Each column produces one component of the next layer's pre-activation output, which are routinely sampled as partial sums are fully computed.
 
-Given the area constraint, I adapted the role of my MAC so it could still do useful ML math. Instead of receiving an activation from a neighboring PE and multiplying it by a stored weight, it takes two vector components at a time, multiplies them, and adds the product to a running total in an accumulator register. Basically, one MAC performs the job an entire column of systolic PEs would: computing the dot product of two vectors.
+Given the area constraint, I adapted my MAC so it could still handle useful machine learning workloads. Instead of receiving an activation from the PE to its left and multiplying it by its active weight, it takes two simultaneously streamed components from weight and activation vectors, multiplies them, and adds the product to a running total in an internal accumulator register. In essence, my MAC performs the job an entire column of PEs would in a systolic array: computing the dot product of two vectors.
 
-The pin constraints drove the rest of the design. Frontier accelerators work mainly with bf16, but at this scale I opted for signed int8 components. Multiplying two 8-bit operands needs 16 input bits and only 8 are available, so the operands are time-multiplexed by a two-state FSM. Reading the result has the same problem in reverse: a 24-bit accumulator doesn't fit on 8 output pins, so all 8 bidirectional pins are configured as outputs (`uio_oe = 8'hFF`) and the accumulator is read out over two cycles using the same phase bit.
+The pin constraints drove the rest of the design. Frontier accelerators work mainly with bf16, but at this scale I opted for signed int8 components. Multiplying two 8-bit operands requires 16 bits of input while only 8 are available at a time, so the operands are time-multiplexed by a two-state FSM. Reading the result has the same problem in reverse: a 24-bit accumulator can't be read out on 8 dedicated and 8 bidirectional output pins (`uio_oe = 8'hFF`), so the accumulator is read out over two cycles using the same phase bit.
 
 ![](docs/datapath.svg)
 
@@ -22,13 +22,13 @@ The pin constraints drove the rest of the design. Frontier accelerators work mai
 
 | Signal        | Dir | Description                                                |
 | ------------- | --- | ---------------------------------------------------------- |
-| `ui_in[7:0]`  | In  | Operand, signed int8 (two's complement)                    |
-| `uo_out[7:0]` | Out | `acc[7:0]` in phase 0, `acc[15:8]` in phase 1              |
-| `uio[7:0]`    | Out | `acc[15:8]` in phase 0, `acc[23:16]` in phase 1            |
+| `ui_in[7:0]`  | In  | Operand, signed int8                |
+| `uo_out[7:0]` | Out | `acc[7:0]` at phase 0, `acc[15:8]` at phase 1              |
+| `uio[7:0]`    | Out | `acc[15:8]` at phase 0, `acc[23:16]` at phase 1            |
 | `clk`         | In  | One component per edge, so one pair per two edges          |
-| `rst_n`       | In  | Active low synchronous reset. Clears accumulator and phase |
+| `rst_n`       | In  | Active low synchronous reset. Clears accumulator, operand buffer reg, and phase |
 
-All 8 bidirectional pins are configured as outputs, so `uio_in` is unused
+*All 8 bidirectional pins are configured as outputs, so `uio_in` is unused
 
 ## How to test
 
@@ -47,7 +47,7 @@ Note that while a component pair is being fed in, the value being driven out is 
 
 ### Reading the result
 
-After the final pair the low half is available immediately, but an additional clock edge is needed to return the FSM to phase 1 so the high half can be sampled. That drain edge is a phase 0 edge, so it overwrites the operand register but leaves the accumulator untouched.
+After the final pair, the low two bytes are available immediately, but an additional clock edge is needed to return the FSM to phase 1 so the high two bytes can be sampled. That drain edge is a phase 0 edge, so it overwrites the operand register but leaves the accumulator untouched.
 
 Reassemble the two 16-bit windows into the 24-bit accumulator:
 
@@ -80,7 +80,7 @@ The accumulator is 24-bit signed, so it holds `-8388608` to `8388607`. The large
 
 ## Running the testbench
 
-The [cocotb testbench](test/test.py) feeds 50 randomized vector pairs through the design and checks the readout against a Python golden model.
+The [cocotb testbench](test/test.py) feeds constrained-random vector pairs through the design and checks the readout against a Python golden model.
 
 ```
 cd test
